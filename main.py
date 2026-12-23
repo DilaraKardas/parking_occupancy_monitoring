@@ -1,6 +1,12 @@
 import time
 import cv2
 import torch
+from core.settings import PARKING_SLOTS_PATH
+from services.parking_matcher import (
+    load_parking_slots,
+    match_vehicles_to_slots,
+    calculate_overlap_ratio,
+)
 
 from core.settings import (
     OUTPUT_PATH,
@@ -38,6 +44,11 @@ def main():
             print("GPU unavailable. Using CPU.")
 
         fps, width, height, total_frames = open_video_info(VIDEO_PATH)
+        parking_slots = load_parking_slots(
+            PARKING_SLOTS_PATH,
+            width,
+            height,
+        )
         print(f"Video: {width}x{height} at {fps:.2f} FPS")
 
         # load the detection model
@@ -100,36 +111,174 @@ def main():
                 else 0.1 * instant_fps + 0.9 * smoothed_fps
             )
 
-            vehicle_count = 0
-            
-            for prediction in result.object_prediction_list: 
+            # Collect vehicle detections
+            vehicle_detections = []
+            vehicle_boxes = []
+
+            for prediction in result.object_prediction_list:
                 class_id = int(prediction.category.id)
-                if class_id not in VEHICLE_CLASSES: 
+
+                if class_id not in VEHICLE_CLASSES:
                     continue
 
+
                 x1, y1, x2, y2 = map(int, prediction.bbox.to_xyxy())
+
+                vehicle_boxes.append((x1, y1, x2, y2))
+                vehicle_detections.append(prediction)
+
+
+            # Match all vehicles to parking slots
+            assignments = match_vehicles_to_slots(
+                vehicle_boxes,
+                parking_slots,
+            )
+
+            # Determine parking slot occupancy
+            slot_occupied = [False] * len(parking_slots)
+
+            for slot_index in assignments:
+                if slot_index is not None:
+                    slot_occupied[slot_index] = True
+
+
+            # Draw parking slot overlays
+            overlay = frame.copy()
+
+            for slot_index, polygon in enumerate(parking_slots):
+                if slot_occupied[slot_index]:
+                    color = (0, 0, 255)  # Red: Occupied
+                else:
+                    color = (0, 255, 0)  # Green: Free
+
+                cv2.fillPoly(overlay, [polygon], color)
+
+            cv2.addWeighted(
+                overlay,
+                0.25,
+                frame,
+                0.75,
+                0,
+                frame,
+            )
+
+
+            # Draw parking slot borders and labels
+            for slot_index, polygon in enumerate(parking_slots):
+
+                if slot_occupied[slot_index]:
+                    color = (0, 0, 255)
+                    status = "Occupied"
+                else:
+                    color = (0, 255, 0)
+                    status = "Free"
+
+                cv2.polylines(
+                    frame,
+                    [polygon],
+                    isClosed=True,
+                    color=color,
+                    thickness=2,
+                )
+
+                moments = cv2.moments(polygon)
+
+                if moments["m00"] != 0:
+                    center_x = int(moments["m10"] / moments["m00"])
+                    center_y = int(moments["m01"] / moments["m00"])
+
+                    label = f"Slot {slot_index + 1}: {status}"
+
+                    cv2.putText(
+                        frame,
+                        label,
+                        (center_x - 55, center_y),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        color,
+                        2,
+                        cv2.LINE_AA,
+                    )
+
+
+            # Draw vehicle bounding boxes and labels
+            vehicle_count = len(vehicle_detections)
+
+            for prediction, slot_index, vehicle_box in zip(
+                vehicle_detections,
+                assignments,
+                vehicle_boxes,
+            ):
+
+                x1, y1, x2, y2 = map(int, prediction.bbox.to_xyxy())
+
                 score = float(prediction.score.value)
                 class_name = prediction.category.name
 
-                # Bounding Box 
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
-                label = f"{class_name}: {score:.2f}"
+                                # Draw vehicle bounding box
+                cv2.rectangle(
+                    frame,
+                    (x1, y1),
+                    (x2, y2),
+                    (0, 255, 0),
+                    2,
+                )
+
+                # Calculate overlap with every parking slot
+                overlap_scores = [
+                    calculate_overlap_ratio(vehicle_box, slot)
+                    for slot in parking_slots
+                ]
+
+                best_slot_index = max(
+                    range(len(overlap_scores)),
+                    key=overlap_scores.__getitem__,
+                )
+
+                best_overlap = overlap_scores[best_slot_index]
+
+                # Prepare vehicle label
+                if slot_index is not None:
+                    assigned_overlap = overlap_scores[slot_index]
+
+                    label = (
+                        f"{class_name}: {score:.2f} | "
+                        f"Slot {slot_index + 1} | "
+                        f"Overlap: {assigned_overlap:.2f}"
+                    )
+                else:
+                    label = (
+                        f"{class_name}: {score:.2f} | "
+                        f"No slot | "
+                        f"Best: S{best_slot_index + 1} "
+                        f"({best_overlap:.2f})"
+                    )
+
+
+
                 font = cv2.FONT_HERSHEY_SIMPLEX
                 scale, thickness = 0.5, 1
 
-                (text_w, text_h), baseline = cv2.getTextSize(label, font, scale, thickness)
+                (text_w, text_h), baseline = cv2.getTextSize(
+                    label,
+                    font,
+                    scale,
+                    thickness,
+                )
+
                 label_top = max(0, y1 - text_h - baseline - 4)
 
                 cv2.rectangle(
                     frame,
                     (x1, label_top),
-                    (x1 + text_w + 4, max(y1, text_h + baseline + 4) if label_top == 0 else y1),
-                    (0, 255, 0),
+                    (x1 + text_w + 4, y1),
+                    (255, 255, 0),
                     -1,
                 )
 
                 text_y = max(text_h + 2, y1 - baseline - 2)
+
                 cv2.putText(
                     frame,
                     label,
@@ -140,7 +289,59 @@ def main():
                     thickness,
                     cv2.LINE_AA,
                 )
-                vehicle_count += 1
+
+            # Parking slot visualization
+            overlay = frame.copy()
+
+            # Fill parking slots with occupancy colors
+            for slot_index, polygon in enumerate(parking_slots):
+                if slot_occupied[slot_index]:
+                    color = (0, 0, 255)  # Red: Occupied
+                else:
+                    color = (0, 255, 0)  # Green: Free
+
+                cv2.fillPoly(overlay, [polygon], color)
+
+            # Apply transparency
+            cv2.addWeighted(overlay, 0.25, frame, 0.75, 0, frame)
+
+            # Draw slot borders and labels
+            for slot_index, polygon in enumerate(parking_slots):
+                if slot_occupied[slot_index]:
+                    color = (0, 0, 255)
+                    status = "Occupied"
+                else:
+                    color = (0, 255, 0)
+                    status = "Free"
+
+                # Draw polygon border
+                cv2.polylines(
+                    frame,
+                    [polygon],
+                    isClosed=True,
+                    color=color,
+                    thickness=2,
+                )
+
+                # Calculate polygon center for text placement
+                moments = cv2.moments(polygon)
+
+                if moments["m00"] != 0:
+                    center_x = int(moments["m10"] / moments["m00"])
+                    center_y = int(moments["m01"] / moments["m00"])
+
+                    label = f"Slot {slot_index + 1}: {status}"
+
+                    cv2.putText(
+                        frame,
+                        label,
+                        (center_x - 55, center_y),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.45,
+                        color,
+                        2,
+                        cv2.LINE_AA,
+                    )    
 
             draw_fps(frame, smoothed_fps)
             video_writer.write(frame)
