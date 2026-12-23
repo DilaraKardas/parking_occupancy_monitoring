@@ -88,9 +88,7 @@ def calculate_overlap_ratio(vehicle_box, parking_slot):
     if vehicle_polygon.area == 0 or not slot_polygon.is_valid:
         return 0.0
 
-    intersection_area = vehicle_polygon.intersection(
-        slot_polygon
-    ).area
+    intersection_area = vehicle_polygon.intersection(slot_polygon).area #calculate intersection area between vehicle and parking slot
 
     overlap_ratio = intersection_area / vehicle_polygon.area
 
@@ -106,8 +104,8 @@ def match_vehicle_to_slot(vehicle_box, parking_slots, threshold=0.20):
         int | None: Matched parking slot index.
     """
 
-    best_slot_index = None
-    best_overlap = 0.0
+    best_slot_index = None # en yüksek overlap oranına sahip park yeri indeksini saklamak için değişken
+    best_overlap = 0.0 #şimdiye kadar bulunan en yüksek overlap oranını saklamak için değişken
 
     for slot_index, parking_slot in enumerate(parking_slots):
         overlap = calculate_overlap_ratio(
